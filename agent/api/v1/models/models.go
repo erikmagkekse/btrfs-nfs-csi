@@ -27,12 +27,66 @@ package models
 
 import (
 	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/url"
-	"strconv"
 	"time"
 )
+
+// --- Tenant auth ---
+
+// TenantRole controls which operations a token is allowed to perform.
+//   - readonly: only GET/HEAD.
+//   - mounter: GET/HEAD on anything, plus POST/DELETE on the export endpoint
+//     of any volume. Nothing else. Intended for CSI nodes / NFS mounters that
+//     need to attach/detach exports but must not create, delete, or mutate
+//     volumes/snapshots/tasks.
+//   - user: tenant-scoped operations, but may not trigger FS-global tasks
+//     (scrub, balance, quota-rescan).
+//   - admin: everything, including FS-global tasks.
+//
+// Default is `admin` for backward compatibility with pre-role `AGENT_TENANTS`
+// entries.
+type TenantRole string
+
+const (
+	RoleReadonly TenantRole = "readonly"
+	RoleMounter  TenantRole = "mounter"
+	RoleUser     TenantRole = "user"
+	RoleAdmin    TenantRole = "admin"
+)
+
+// TenantInfo describes a single `AGENT_TENANTS` entry, keyed by token. The
+// same tenant name may appear under multiple tokens (for token rotation);
+// roles must be consistent across those entries, but Identity is per-token.
+// Identity is the value stamped into the `created-by` label on resources
+// the token creates, and what ownership enforcement compares against.
+type TenantInfo struct {
+	Name     string     // tenant name (shared across tokens of the same tenant)
+	Role     TenantRole // role assigned to this token
+	Identity string     // per-token identity; stamped into created-by and gates ownership (empty = unset)
+}
+
+// WhoamiResponse describes the authenticated caller's own tenant/role/identity.
+type WhoamiResponse struct {
+	Tenant      string     `json:"tenant"`             // tenant name
+	Role        TenantRole `json:"role"`               // role of the calling token
+	Identity    string     `json:"identity,omitempty"` // configured identity (empty if unset)
+	Fingerprint string     `json:"fingerprint"`        // HMAC-SHA256 fingerprint of the token (hex)
+}
+
+// TenantTokenResponse is one token entry inside a tenant. The token itself
+// is never returned; only a non-reversible HMAC-SHA256 fingerprint so
+// operators can distinguish multiple tokens for the same tenant.
+type TenantTokenResponse struct {
+	Fingerprint string     `json:"fingerprint"`        // HMAC-SHA256 fingerprint (hex)
+	Role        TenantRole `json:"role"`               // token role
+	Identity    string     `json:"identity,omitempty"` // configured identity (empty if unset)
+}
+
+// TenantResponse is returned by ListTokens: the caller's own tenant with
+// every token configured for it (fingerprints only, never raw tokens).
+type TenantResponse struct {
+	Name   string                `json:"name"`   // tenant name
+	Tokens []TenantTokenResponse `json:"tokens"` // every token configured for this tenant
+}
 
 // --- Volume requests ---
 
@@ -42,7 +96,7 @@ type VolumeCreateRequest struct {
 	Name        string            `json:"name"`             // ^[a-zA-Z0-9_-]{1,128}$
 	SizeBytes   uint64            `json:"size_bytes"`       // subvolume size in bytes
 	NoCOW       bool              `json:"nocow"`            // disable copy-on-write (chattr +C)
-	Compression string            `json:"compression"`      // "zstd", "zstd:3", "zlib", "zlib:5", "lzo", or ""
+	Compression string            `json:"compression"`      // "zstd", "zstd:3", "zlib", "zlib:5", "lzo", "none" (off), or "" (mount decides)
 	QuotaBytes  uint64            `json:"quota_bytes"`      // btrfs qgroup limit (0 = no quota)
 	UID         int               `json:"uid"`              // owner UID (0-65534)
 	GID         int               `json:"gid"`              // owner GID (0-65534)
@@ -108,12 +162,20 @@ type VolumeExportDeleteRequest struct {
 
 // --- Task requests ---
 
-// TaskCreateRequest creates a background task (scrub, test).
+// TaskCreateRequest creates a background task (scrub, balance, defragment, test).
 // POST /v1/tasks/:type
+//
+// Volume and Path are consumed by type="defragment" to target a specific
+// volume and optionally a sub-path within it; other task types ignore these
+// fields. Defragment does not support snapshots because snapshots are
+// read-only in this agent; clones (which are writable) can be defragmented
+// like any other volume.
 type TaskCreateRequest struct {
 	Timeout string            `json:"timeout,omitempty"` // Go duration string, e.g. "6h", "30m"
 	Opts    map[string]string `json:"opts,omitempty"`    // task-specific options
 	Labels  map[string]string `json:"labels,omitempty"`
+	Volume  string            `json:"volume,omitempty"` // defragment target
+	Path    string            `json:"path,omitempty"`   // defragment sub-path (relative, requires Volume)
 }
 
 // --- Volume responses ---
@@ -133,9 +195,10 @@ type VolumeDetailResponse struct {
 	Name         string                 `json:"name"`                     // volume name
 	CreatedBy    string                 `json:"created_by,omitempty"`     // identity that created this volume
 	Path         string                 `json:"path"`                     // absolute path on the agent host
+	UUID         string                 `json:"uuid"`                     // btrfs subvolume UUID
 	SizeBytes    uint64                 `json:"size_bytes"`               // subvolume size in bytes
 	NoCOW        bool                   `json:"nocow"`                    // copy-on-write disabled (chattr +C)
-	Compression  string                 `json:"compression"`              // compression algorithm (e.g. "zstd", "zlib", "lzo", "")
+	Compression  string                 `json:"compression"`              // "zstd", "zstd:3", "zlib", "zlib:5", "lzo", "none" (off), or "" (mount decides)
 	QuotaBytes   uint64                 `json:"quota_bytes"`              // btrfs qgroup limit in bytes
 	UsedBytes    uint64                 `json:"used_bytes"`               // bytes used (btrfs qgroup accounting)
 	UID          int                    `json:"uid"`                      // owner UID
@@ -180,6 +243,7 @@ type SnapshotDetailResponse struct {
 	CreatedBy      string `json:"created_by,omitempty"` // identity that created this snapshot
 	Volume         string `json:"volume"`               // source volume name
 	Path           string `json:"path"`                 // absolute path on the agent host
+	UUID           string `json:"uuid"`                 // btrfs subvolume UUID
 	SizeBytes      uint64 `json:"size_bytes"`           // size in bytes (from source volume at snapshot time)
 	UsedBytes      uint64 `json:"used_bytes"`           // bytes used (btrfs qgroup accounting)
 	ExclusiveBytes uint64 `json:"exclusive_bytes"`      // exclusive bytes (not shared with other snapshots)
@@ -394,77 +458,9 @@ const (
 
 // Task type identifiers for POST /v1/tasks/:type.
 const (
-	TaskTypeScrub = "scrub"
-	TaskTypeTest  = "test"
+	TaskTypeScrub       = "scrub"
+	TaskTypeBalance     = "balance"
+	TaskTypeDefragment  = "defragment"
+	TaskTypeQuotaRescan = "quota-rescan"
+	TaskTypeTest        = "test"
 )
-
-// --- Pagination helpers ---
-
-// ListOpts configures list endpoint queries (pagination + label filtering).
-type ListOpts struct {
-	After  string   // opaque cursor from a previous response's Next field
-	Limit  int      // items per page (0 = pagination disabled, negative = use client default)
-	Labels []string // label filters in "key=value" format
-}
-
-// Query builds url.Values for a list request. defaultLimit is used when Limit is negative.
-func (o ListOpts) Query(defaultLimit int) url.Values {
-	q := GenerateLabelQuery(o.Labels)
-	if o.After != "" {
-		q.Set("after", o.After)
-	}
-	limit := o.Limit
-	if limit < 0 {
-		limit = defaultLimit
-	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	return q
-}
-
-// GenerateLabelQuery converts label filters to url.Values with repeated "label" keys.
-func GenerateLabelQuery(labels []string) url.Values {
-	v := make(url.Values)
-	for _, l := range labels {
-		v.Add("label", l)
-	}
-	return v
-}
-
-// --- Error types ---
-
-// AgentError represents an HTTP error response from the agent API.
-type AgentError struct {
-	StatusCode int
-	Code       string
-	Message    string
-}
-
-func (e *AgentError) Error() string {
-	return fmt.Sprintf("agent error %d (%s): %s", e.StatusCode, e.Code, e.Message)
-}
-
-// IsConflict reports whether err is a 409 Conflict response.
-func IsConflict(err error) bool {
-	if ae, ok := err.(*AgentError); ok {
-		return ae.StatusCode == http.StatusConflict
-	}
-	return false
-}
-
-// IsNotFound reports whether err is a 404 Not Found response.
-func IsNotFound(err error) bool {
-	if ae, ok := err.(*AgentError); ok {
-		return ae.StatusCode == http.StatusNotFound
-	}
-	return false
-}
-
-// IsLocked reports whether err is a 423 Locked response (e.g. volume has active exports).
-func IsLocked(err error) bool {
-	if ae, ok := err.(*AgentError); ok {
-		return ae.StatusCode == http.StatusLocked
-	}
-	return false
-}

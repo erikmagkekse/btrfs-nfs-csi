@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -23,9 +24,9 @@ type Manager struct {
 
 // NewManager creates a new Manager with persistence under taskDir.
 // maxConcurrent limits the number of tasks running simultaneously.
-func NewManager(taskDir string, maxConcurrent int, pollInterval time.Duration) *Manager {
+func NewManager(taskDir string, maxConcurrent int, pollInterval time.Duration) (*Manager, error) {
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
-		log.Fatal().Err(err).Str("path", taskDir).Msg("failed to create tasks directory")
+		return nil, fmt.Errorf("create tasks directory %q: %w", taskDir, err)
 	}
 	if pollInterval <= 0 {
 		pollInterval = 5 * time.Second
@@ -44,7 +45,7 @@ func NewManager(taskDir string, maxConcurrent int, pollInterval time.Duration) *
 		log.Warn().Msg("task manager initialized with unlimited concurrency")
 	}
 	tm.loadFromDisk()
-	return tm
+	return tm, nil
 }
 
 // Create starts a task as a background goroutine and returns its ID.
@@ -166,7 +167,16 @@ func (tm *Manager) Get(id string) (*Task, error) {
 }
 
 // List returns copies of all tasks, optionally filtered by type.
-func (tm *Manager) List(taskType string) []Task {
+// Multiple types are OR'ed. Empty strings in the filter are ignored.
+// Calling without arguments (or with a single empty string) returns all tasks.
+func (tm *Manager) List(taskTypes ...string) []Task {
+	filter := make([]string, 0, len(taskTypes))
+	for _, t := range taskTypes {
+		if t != "" {
+			filter = append(filter, t)
+		}
+	}
+
 	tm.mu.Lock()
 	snapshot := make([]*runningTask, 0, len(tm.tasks))
 	for _, rt := range tm.tasks {
@@ -177,7 +187,7 @@ func (tm *Manager) List(taskType string) []Task {
 	result := make([]Task, 0, len(snapshot))
 	for _, rt := range snapshot {
 		t := rt.state.Load()
-		if taskType != "" && t.Type != taskType {
+		if len(filter) > 0 && !slices.Contains(filter, t.Type) {
 			continue
 		}
 		result = append(result, *t)
@@ -234,8 +244,11 @@ func (tm *Manager) Cleanup(maxAge time.Duration) {
 		switch t.Status {
 		case TaskCompleted, TaskFailed, TaskCancelled:
 			if t.CompletedAt != nil && t.CompletedAt.Before(cutoff) {
+				if err := os.Remove(tm.taskFile(id)); err != nil && !os.IsNotExist(err) {
+					log.Warn().Err(err).Str("task", id).Msg("task cleanup: failed to remove file, retrying on next tick")
+					continue
+				}
 				delete(tm.tasks, id)
-				_ = os.Remove(tm.taskFile(id))
 				removed++
 			}
 		}

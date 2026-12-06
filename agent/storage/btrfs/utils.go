@@ -2,6 +2,7 @@ package btrfs
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -219,14 +220,72 @@ func parseScrubStatus(out string) (*ScrubStatus, error) {
 	return s, nil
 }
 
+// parseBalanceStatus parses `btrfs balance status -v` output.
+// Expected states:
+//   - "No balance found on '/path'"          -> idle
+//   - "Balance on '/path' is running"        -> running
+//   - "Balance on '/path' is paused"         -> paused
+//   - "Balance on '/path' is cancelling"     -> running + cancel pending
+//
+// Progress line (when running/paused):
+//
+//	"N out of about M chunks balanced (K considered), P% left"
+func parseBalanceStatus(out string) (*BalanceStatus, error) {
+	s := &BalanceStatus{}
+	for line := range strings.SplitSeq(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(trimmed, "No balance found"):
+			return s, nil
+		case strings.Contains(trimmed, "is running"), strings.Contains(trimmed, "is cancelling"):
+			s.Running = true
+		case strings.Contains(trimmed, "is paused"):
+			s.Running = true
+			s.Paused = true
+		}
+		if strings.Contains(trimmed, "chunks balanced") {
+			fields := strings.Fields(trimmed)
+			// "N out of about M chunks balanced (K considered), P% left"
+			if len(fields) >= 10 && fields[1] == "out" && fields[2] == "of" && fields[3] == "about" {
+				s.ChunksDone, _ = strconv.ParseUint(fields[0], 10, 64)
+				s.ChunksTotal, _ = strconv.ParseUint(fields[4], 10, 64)
+			}
+		}
+	}
+	return s, nil
+}
+
+// parseQuotaRescanStatus parses `btrfs quota rescan -s` output.
+// btrfs-progs emits:
+//   - "no rescan operation in progress"                  -> idle
+//   - "quota rescan status:\nrunning, current key ..."   -> running
+func parseQuotaRescanStatus(out string) *QuotaRescanStatus {
+	s := &QuotaRescanStatus{}
+	for line := range strings.SplitSeq(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "no rescan") {
+			return s
+		}
+		if strings.HasPrefix(trimmed, "running") {
+			s.Running = true
+		}
+	}
+	return s
+}
+
 // subvolEntry holds a parsed line from `btrfs subvolume list -o`.
 type subvolEntry struct {
 	ID   string
+	UUID string
 	Path string
 }
 
 // parseSubvolumeListFull parses `btrfs subvolume list -o` output into ID + path pairs.
 // Format: ID 259 gen 12 top level 5 path tenant/vol1/data
+// With -u: ID 259 gen 12 top level 5 uuid 8f3c1c2e-... path tenant/vol1/data
 func parseSubvolumeListFull(out string) []subvolEntry {
 	var entries []subvolEntry
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
@@ -237,16 +296,44 @@ func parseSubvolumeListFull(out string) []subvolEntry {
 		if len(fields) < 9 || fields[0] != "ID" {
 			continue
 		}
-		_, path, ok := strings.Cut(line, " path ")
+		before, path, ok := strings.Cut(line, " path ")
 		if !ok {
 			continue
 		}
+		var uuid string
+		if _, u, ok := strings.Cut(before, " uuid "); ok {
+			uuid = strings.TrimSpace(u)
+		}
 		entries = append(entries, subvolEntry{
 			ID:   fields[1],
+			UUID: uuid,
 			Path: path,
 		})
 	}
 	return entries
+}
+
+// subvolumeShowField returns the value of the `key` line in `btrfs subvolume show`
+// output, "" if absent. Prefix match, so "UUID:" skips "Parent UUID:" and
+// "Received UUID:".
+func subvolumeShowField(out, key string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), key); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// parseSubvolumeUUID extracts the lowercased UUID from `btrfs subvolume show` output.
+func parseSubvolumeUUID(out string) (string, error) {
+	uuid := strings.ToLower(subvolumeShowField(out, "UUID:"))
+	if !canonicalUUID.MatchString(uuid) {
+		return "", fmt.Errorf("invalid subvolume uuid %q", uuid)
+	}
+	return uuid, nil
 }
 
 // parseQgroupMap parses `btrfs qgroup show -re --raw` output into a map keyed by qgroup ID.

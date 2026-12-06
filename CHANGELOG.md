@@ -1,5 +1,83 @@
 # Changelog
 
+## v0.12.0
+
+Subvolume UUIDs in metadata and as NFS export fsid, a dependency refresh with container stages pinned by SHA256 digest, OCI annotations on the published image, and NoCOW and compression fixes.
+
+### Improvements
+- Derive the NFS export fsid from the btrfs subvolume UUID (#184)
+
+### Bug Fixes
+- Fix NoCOW and compression not being applied to btrfs in special cases (#183)
+- Fix the stale image tag in the agent quadlet and add Restart=always (#185)
+
+### Dependencies
+- Refresh dependencies, pin container base images by digest (#182)
+
+## v0.11.2
+
+CLI saved-agent endpoints, Go 1.26.3 toolchain bump with the GO-2026-4918 stdlib fix, and a dependency refresh across the tree. Penultimate v0.11.x stop before the project is replaced by ButterStore (see `RELEASE.md`).
+
+### Features
+- Add `agents` subcommand for managing saved remote endpoints (#166)
+
+### Security
+- Bump Go to 1.26.3, fixes GO-2026-4918 (#168)
+
+### Documentation
+- README: add ButterStore logo
+
+### Dependencies
+- Bump `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/client-go`, `k8s.io/mount-utils` from 0.35.4 to 0.36.0 (#168)
+- Bump `google.golang.org/grpc` from 1.80.0 to 1.81.0 (#165)
+- Bump `golang.org/x/term` from 0.42.0 to 0.43.0 (#167)
+- Bump `golang.org/x/crypto` from 0.50.0 to 0.51.0 (#168)
+- Refresh remaining direct and indirect dependencies (#168)
+
+## v0.11.1
+
+Per-request audit access log plus default-filter, CodeQL fixes, and logging hardening. Final lap before the project is replaced by ButterStore (see `RELEASE.md`).
+
+### Features
+- Add request tracing and structured JSON log output (#163)
+
+### Improvements
+- Stamp caller identity onto agent request and event logs (#160)
+- Silence CodeQL go/path-injection false positives (#157)
+- Tighten logging and error handling (#161)
+
+### Bug Fixes
+- Honour AGENT_CSI_IDENTITY in default list filter (#158)
+
+### Dependencies
+- Bump `github.com/rs/zerolog` from 1.35.0 to 1.35.1 (#145)
+
+## v0.11.0
+
+Security and operations release. Adds three-level RBAC, bcrypt-hashable tokens, denial telemetry, token introspection, and four new btrfs maintenance task types.
+
+### Features
+- Add btrfs balance task with scrub/balance mutex (#141)
+- Add scrub task flags: readonly, force, ioprio-class, ioprio-classdata (#142)
+- Add defragment task, tenant-scoped with path-traversal safety (#143)
+- Add quota-rescan task with squota-aware error translation (#144)
+- Quickstart-agent.sh hardening: Podman version check, system-disk guard, existing-FS confirm, port-conflict check, Quadlet-download error path
+
+### Security
+- Add three-level RBAC: roles, identity, and resource ownership (#150)
+- Accept bcrypt-hashed tokens in AGENT_TENANTS, add hash-token CLI (#151)
+- Harden tenant auth: constant-time compare, reserve internal names (#140)
+
+### Bug Fixes
+- Reject client-supplied clone.source.* labels at API boundary (#152)
+- Fix pagination defaults and reject invalid cursors (#153)
+- Quickstart-agent.sh: `findmnt` returning empty no longer kills the script under `set -e`
+
+### Dependencies
+- Bump `k8s.io/api` from 0.35.3 to 0.35.4 (#139)
+- Bump `k8s.io/client-go` from 0.35.3 to 0.35.4 (#136)
+- Bump `k8s.io/mount-utils` from 0.35.3 to 0.35.4 (#138)
+
 ## v0.10.0
 
 Major feature release. The agent is now a multi-purpose storage backend with a standalone CLI, REST API, task system, and label-based multi-tenancy. 
@@ -104,7 +182,7 @@ This release adds the Helm chart as the primary deployment method for the CSI dr
 - Rename `helm.yml` to `ci-helm.yml`, add `helm-release.yml` as reusable workflow (#71)
 
 ### Breaking Changes
-- `btrfs_nfs_csi_controller_agent_health_total` metric removed — use `agent_ops_total{operation="health_check"}` instead (#69)
+- `btrfs_nfs_csi_controller_agent_health_total` metric removed, use `agent_ops_total{operation="health_check"}` instead (#69)
 - Health checks now tracked in `agent_ops_total` and `agent_duration_seconds` with `operation=health_check` (#69)
 
 ## v0.9.9
@@ -126,7 +204,7 @@ This release adds the Helm chart as the primary deployment method for the CSI dr
 - Unit tests for driver utils (ResolveNodeIP) (#59)
 
 ### Security
-- Bump `google.golang.org/grpc` to v1.79.3 — fixes CVE-2026-33186 (authorization bypass via missing leading slash in `:path`, CVSS 9.1 Critical)
+- Bump `google.golang.org/grpc` to v1.79.3, fixes CVE-2026-33186 (authorization bypass via missing leading slash in `:path`, CVSS 9.1 Critical)
 
 ### Other
 - Improved controller agent version check message on non-matching commit builds, issue #54 (#56)

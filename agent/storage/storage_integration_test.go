@@ -92,12 +92,15 @@ func (s *StorageIntegrationSuite) SetupSuite() {
 
 	// Default permissive mock exporter
 	exporter := &nfs.MockExporter{}
-	exporter.On("Export", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	exporter.On("Export", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	exporter.On("Unexport", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	exporter.On("ListExports", mock.Anything).Return([]nfs.ExportInfo{}, nil).Maybe()
 
 	taskDir := filepath.Join(s.mnt, config.TasksDir)
 	s.Require().NoError(os.MkdirAll(taskDir, 0o755))
+
+	tm, err := task.NewManager(taskDir, 0, 0)
+	s.Require().NoError(err)
 
 	s.storage = &Storage{
 		basePath:        s.mnt,
@@ -108,7 +111,7 @@ func (s *StorageIntegrationSuite) SetupSuite() {
 		tenants:         []string{"test"},
 		defaultDirMode:  0o755,
 		defaultDataMode: "2770",
-		tasks:           task.NewManager(taskDir, 0, 0),
+		tasks:           tm,
 		volumes:         meta.NewStore[VolumeMetadata](s.mnt),
 		snapshots:       meta.NewStore[SnapshotMetadata](s.mnt, config.SnapshotsDir),
 	}
@@ -132,11 +135,18 @@ func (s *StorageIntegrationSuite) TestVolumeLifecycle() {
 	dataDir := filepath.Join(s.tenantDir, "lifecycle-vol", config.DataDir)
 	s.Assert().True(s.storage.btrfs.SubvolumeExists(s.ctx, dataDir))
 
+	// UUID recorded at creation matches the subvolume
+	realUUID, err := s.storage.btrfs.SubvolumeUUID(s.ctx, dataDir)
+	s.Require().NoError(err)
+	s.Assert().Equal(realUUID, meta.UUID, "metadata uuid must match btrfs subvolume show")
+	s.Assert().Equal(realUUID, readVolumeMeta(s.T(), filepath.Join(s.tenantDir, "lifecycle-vol")).UUID, "uuid must be persisted")
+
 	// Get
 	got, err := s.storage.GetVolume("test", "lifecycle-vol")
 	s.Require().NoError(err)
 	s.Assert().Equal(meta.Name, got.Name)
 	s.Assert().Equal(meta.SizeBytes, got.SizeBytes)
+	s.Assert().Equal(realUUID, got.UUID)
 
 	// List
 	vols, err := s.storage.ListVolumes("test")
@@ -166,6 +176,30 @@ func (s *StorageIntegrationSuite) TestVolumeLifecycle() {
 	s.Assert().False(s.storage.btrfs.SubvolumeExists(s.ctx, dataDir))
 	_, statErr := os.Stat(filepath.Join(s.tenantDir, "lifecycle-vol"))
 	s.Assert().True(os.IsNotExist(statErr))
+}
+
+func (s *StorageIntegrationSuite) TestMigrateSubvolumeUUID() {
+	meta, err := s.storage.CreateVolume(s.ctx, "test", VolumeCreateRequest{
+		Name: "migrate-vol", SizeBytes: 10 * 1024 * 1024,
+	})
+	s.Require().NoError(err)
+	realUUID := meta.UUID
+	s.Require().NotEmpty(realUUID)
+
+	// rewrite metadata as an older agent would: no uuid, one exported client
+	_, err = s.storage.volumes.Update("test", "migrate-vol", func(m *VolumeMetadata) {
+		m.UUID = ""
+		m.Exports = []ExportMetadata{{IP: "10.0.0.1", Labels: map[string]string{"pv": "x"}}}
+	})
+	s.Require().NoError(err)
+
+	s.storage.MigrateSubvolumeUUIDs(s.ctx)
+
+	got, err := s.storage.GetVolume("test", "migrate-vol")
+	s.Require().NoError(err)
+	s.Assert().Equal(realUUID, got.UUID, "migration must read the real subvolume uuid")
+	s.Require().Len(got.Exports, 1)
+	s.Assert().Equal("true", got.Exports[0].Labels[config.LabelExportFSIDCRC32], "attached client keeps the crc32 scheme")
 }
 
 func (s *StorageIntegrationSuite) TestVolumeWithQuota() {
@@ -262,6 +296,11 @@ func (s *StorageIntegrationSuite) TestSnapshotLifecycle() {
 	snapDataDir := filepath.Join(s.tenantDir, config.SnapshotsDir, "my-snapshot", config.DataDir)
 	s.Assert().True(s.storage.btrfs.SubvolumeExists(s.ctx, snapDataDir))
 
+	// Snapshot carries its own subvolume uuid
+	snapUUID, err := s.storage.btrfs.SubvolumeUUID(s.ctx, snapDataDir)
+	s.Require().NoError(err)
+	s.Assert().Equal(snapUUID, snap.UUID, "snapshot uuid must match btrfs subvolume show")
+
 	// Get
 	got, err := s.storage.GetSnapshot("test", "my-snapshot")
 	s.Require().NoError(err)
@@ -318,8 +357,13 @@ func (s *StorageIntegrationSuite) TestCloneLifecycle() {
 	s.Require().NoError(err)
 	s.Assert().Equal("my-clone", clone.Name)
 
-	// Verify data exists in clone
+	// Clone carries its own subvolume uuid
 	cloneDataDir := filepath.Join(s.tenantDir, "my-clone", config.DataDir)
+	cloneUUID, err := s.storage.btrfs.SubvolumeUUID(s.ctx, cloneDataDir)
+	s.Require().NoError(err)
+	s.Assert().Equal(cloneUUID, clone.UUID, "clone uuid must match btrfs subvolume show")
+
+	// Verify data exists in clone
 	content, err := os.ReadFile(filepath.Join(cloneDataDir, "testfile.txt"))
 	s.Require().NoError(err)
 	s.Assert().Equal("hello from volume", string(content))
@@ -340,7 +384,7 @@ func (s *StorageIntegrationSuite) TestExportMetadataPersistence() {
 	s.Require().NoError(err)
 
 	volDir := filepath.Join(s.tenantDir, "export-vol")
-	exporter.On("Export", mock.Anything, volDir, "10.0.0.1").Return(nil)
+	exporter.On("Export", mock.Anything, volDir, "10.0.0.1", mock.Anything).Return(nil)
 	exporter.On("Unexport", mock.Anything, volDir, "10.0.0.1").Return(nil)
 
 	// Export
@@ -365,7 +409,7 @@ func (s *StorageIntegrationSuite) TestExportMetadataPersistence() {
 
 	// Restore default permissive exporter for remaining tests
 	defaultExporter := &nfs.MockExporter{}
-	defaultExporter.On("Export", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	defaultExporter.On("Export", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	defaultExporter.On("Unexport", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	defaultExporter.On("ListExports", mock.Anything).Return([]nfs.ExportInfo{}, nil).Maybe()
 	s.storage.exporter = defaultExporter
@@ -415,7 +459,7 @@ func (s *StorageIntegrationSuite) TestStartScrub() {
 
 	// wait for completion
 	var tsk *task.Task
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		tsk, err = s.storage.Tasks().Get(taskID)
 		s.Require().NoError(err)
 		if tsk.Status == task.TaskCompleted || tsk.Status == task.TaskFailed {
@@ -432,11 +476,12 @@ func (s *StorageIntegrationSuite) TestStartScrub() {
 func (s *StorageIntegrationSuite) TestStartScrubDuplicate() {
 	// start a blocking scrub in background
 	started := make(chan struct{})
-	s.storage.Tasks().Create(string(task.TypeScrub), task.TaskOpts{}, func(ctx context.Context, update *task.Update) error {
+	id := s.storage.Tasks().Create(string(task.TypeScrub), task.TaskOpts{}, func(ctx context.Context, update *task.Update) error {
 		close(started)
 		<-ctx.Done()
 		return ctx.Err()
 	})
+	defer s.cancelAndAwait(id)
 	<-started
 
 	// second scrub should be rejected
@@ -445,6 +490,80 @@ func (s *StorageIntegrationSuite) TestStartScrubDuplicate() {
 	var se *StorageError
 	s.Require().ErrorAs(err, &se)
 	s.Assert().Equal(ErrBusy, se.Code)
+}
+
+// cancelAndAwait cancels the task and waits until it leaves the Running/Pending
+// states, so the next test in the suite starts from a clean maintenance slot.
+func (s *StorageIntegrationSuite) cancelAndAwait(id string) {
+	_ = s.storage.Tasks().Cancel(id)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		t, err := s.storage.Tasks().Get(id)
+		if err != nil || (t.Status != task.TaskRunning && t.Status != task.TaskPending) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.T().Logf("warning: task %s did not leave Running/Pending within 5s", id)
+}
+
+func (s *StorageIntegrationSuite) TestStartBalance_UsageFilter() {
+	// dusage=100 matches every data chunk, so the balance runs even on an almost-empty fs.
+	taskID, err := s.storage.StartBalance(s.ctx, map[string]string{"dusage": "100"}, nil, 0)
+	s.Require().NoError(err)
+	s.Assert().NotEmpty(taskID)
+
+	var tsk *task.Task
+	for range 60 {
+		tsk, err = s.storage.Tasks().Get(taskID)
+		s.Require().NoError(err)
+		if tsk.Status == task.TaskCompleted || tsk.Status == task.TaskFailed {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	s.Assert().Equal(task.TaskCompleted, tsk.Status)
+}
+
+func (s *StorageIntegrationSuite) TestStartBalance_BusyWithScrub() {
+	started := make(chan struct{})
+	id := s.storage.Tasks().Create(string(task.TypeScrub), task.TaskOpts{}, func(ctx context.Context, update *task.Update) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	defer s.cancelAndAwait(id)
+	<-started
+
+	_, err := s.storage.StartBalance(s.ctx, map[string]string{"dusage": "100"}, nil, 0)
+	s.Require().Error(err)
+	var se *StorageError
+	s.Require().ErrorAs(err, &se)
+	s.Assert().Equal(ErrBusy, se.Code)
+}
+
+func (s *StorageIntegrationSuite) TestStartBalance_Cancel() {
+	taskID, err := s.storage.StartBalance(s.ctx, map[string]string{"dusage": "100"}, nil, 0)
+	s.Require().NoError(err)
+
+	time.Sleep(100 * time.Millisecond)
+	s.Require().NoError(s.storage.Tasks().Cancel(taskID))
+
+	var tsk *task.Task
+	for range 60 {
+		tsk, err = s.storage.Tasks().Get(taskID)
+		s.Require().NoError(err)
+		if tsk.Status != task.TaskRunning && tsk.Status != task.TaskPending {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	s.Assert().Contains([]task.TaskStatus{task.TaskCancelled, task.TaskCompleted}, tsk.Status,
+		"balance should end in cancelled or completed (if finished before cancel landed)")
+
+	bst, err := s.storage.btrfs.BalanceStatus(s.ctx, s.mnt)
+	s.Require().NoError(err)
+	s.Assert().False(bst.Running, "kernel-side balance must be stopped after cancel")
 }
 
 func (s *StorageIntegrationSuite) TestTaskPersistence() {
@@ -481,7 +600,8 @@ func (s *StorageIntegrationSuite) TestTaskLoadFromDisk() {
 	writeTestJSONFile(s.T(), filepath.Join(taskDir, "stale-task-123.json"), &staleTask)
 
 	// create new TaskManager (triggers loadFromDisk)
-	tm := task.NewManager(taskDir, 0, 0)
+	tm, err := task.NewManager(taskDir, 0, 0)
+	s.Require().NoError(err)
 
 	// stale task should be marked failed
 	tsk, err := tm.Get("stale-task-123")
@@ -521,7 +641,7 @@ func (s *StorageIntegrationSuite) TestScrubOnEmptyFilesystem() {
 	taskID, err := s.storage.StartScrub(s.ctx, nil, nil, 0)
 	s.Require().NoError(err)
 
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		tsk, err := s.storage.Tasks().Get(taskID)
 		s.Require().NoError(err)
 		if tsk.Status == task.TaskCompleted || tsk.Status == task.TaskFailed {
@@ -544,7 +664,8 @@ func (s *StorageIntegrationSuite) TestScrubRestartRecovery() {
 	writeTestJSONFile(s.T(), filepath.Join(taskDir, "stale-scrub.json"), &staleTask)
 
 	// create new TaskManager (simulates agent restart)
-	tm := task.NewManager(taskDir, 0, 0)
+	tm, err := task.NewManager(taskDir, 0, 0)
+	s.Require().NoError(err)
 
 	// stale scrub should be failed
 	tsk, err := tm.Get("stale-scrub")
@@ -558,7 +679,7 @@ func (s *StorageIntegrationSuite) TestScrubRestartRecovery() {
 	s.Require().NoError(err)
 	s.Assert().NotEmpty(newID)
 
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		t, _ := tm.Get(newID)
 		if t.Status == task.TaskCompleted || t.Status == task.TaskFailed {
 			break

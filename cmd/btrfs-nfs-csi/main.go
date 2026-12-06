@@ -38,10 +38,15 @@ func main() {
 		}
 	}
 	zerolog.SetGlobalLevel(level)
-	log.Logger = zerolog.New(zerolog.ConsoleWriter{
-		Out:        os.Stderr,
-		TimeFormat: time.RFC3339,
-	}).With().Timestamp().Logger()
+	switch os.Getenv("LOG_FORMAT") {
+	case "json":
+		log.Logger = zerolog.New(os.Stderr).With().Timestamp().Logger()
+	default:
+		log.Logger = zerolog.New(zerolog.ConsoleWriter{
+			Out:        os.Stderr,
+			TimeFormat: time.RFC3339,
+		}).With().Timestamp().Logger()
+	}
 
 	app := &cli.Command{
 		Name:  "btrfs-nfs-csi",
@@ -65,8 +70,12 @@ Issues: https://github.com/erikmagkekse/btrfs-nfs-csi/issues`,
 				versionCmd(),
 				statsCmd(),
 				healthCmd(),
+				whoamiCmd(),
+				tokensCmd(),
 			),
+			hashTokenCmd(),
 			agentCmd(),
+			agentsCmd(),
 			integrationCmd(),
 			controllerBackwardsCompatibilityWillBeRemovedInTheFuture(),
 			driverBackwardsCompatibilityWillBeRemovedInTheFuture(),
@@ -85,7 +94,7 @@ Issues: https://github.com/erikmagkekse/btrfs-nfs-csi/issues`,
 func agentCmd() *cli.Command {
 	return &cli.Command{
 		Name:     "agent",
-		Usage:    "Start the agent",
+		Usage:    "Start the agent (server-side)",
 		Category: "Server",
 		Action: func(_ context.Context, _ *cli.Command) error {
 			log.Info().Str("version", version).Str("commit", commit).Msg("starting btrfs-nfs-csi agent by Erik Groh <me@eriks.life> (https://github.com/erikmagkekse)")
@@ -94,6 +103,14 @@ func agentCmd() *cli.Command {
 			}
 			return nil
 		},
+	}
+}
+
+func agentsCmd() *cli.Command {
+	return &cli.Command{
+		Name:     "agents",
+		Usage:    "Manage saved remote agents (client-side context)",
+		Commands: agentsSubcommands(),
 	}
 }
 

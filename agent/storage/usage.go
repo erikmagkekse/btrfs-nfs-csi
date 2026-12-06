@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -33,8 +32,9 @@ func (s *Storage) startUsageUpdater(ctx context.Context, mgr *btrfs.Manager, int
 }
 
 func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant string) {
+	ctx = log.With().Str("tenant", tenant).Logger().WithContext(ctx)
 	start := time.Now()
-	log.Debug().Str("tenant", tenant).Msg("usage updater: starting scan")
+	log.Ctx(ctx).Debug().Msg("usage updater: starting scan")
 
 	// bulk-fetch qgroup usage: 2 btrfs commands total instead of 2*N
 	var usageMap map[string]btrfs.QgroupInfo
@@ -42,7 +42,7 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 		var err error
 		usageMap, err = mgr.QgroupUsageBulk(ctx, s.mountPoint)
 		if err != nil {
-			log.Warn().Err(err).Str("tenant", tenant).Msg("usage updater: bulk qgroup query failed, skipping usage updates")
+			log.Ctx(ctx).Warn().Err(err).Msg("usage updater: bulk qgroup query failed, skipping usage updates")
 		}
 	}
 
@@ -52,7 +52,12 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 			return true
 		}
 
-		dataDir := s.volumes.DataPath(tenant, name)
+		dataDir, err := s.volumes.DataPath(tenant, name)
+		if err != nil {
+			log.Warn().Err(err).Str("volume", name).Msg("usage updater: invalid volume path, skipping")
+			failed++
+			return true
+		}
 		meta := *cached
 		count++
 		changed := false
@@ -80,7 +85,7 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 		// detect usage drift
 		var used uint64
 		if meta.QuotaBytes > 0 && usageMap != nil {
-			relPath, _ := filepath.Rel(s.mountPoint, dataDir)
+			relPath := s.relToMount(dataDir)
 			if qi, ok := usageMap[relPath]; ok {
 				used = qi.Referenced
 			} else {
@@ -128,7 +133,7 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 	})
 
 	VolumesGauge.WithLabelValues(tenant).Set(float64(count))
-	log.Info().Str("tenant", tenant).Int("volumes", count).Int("updated", updated).Int("failed", failed).Str("took", time.Since(start).String()).Msg("usage updater: scan complete")
+	log.Ctx(ctx).Info().Int("volumes", count).Int("updated", updated).Int("failed", failed).Str("took", time.Since(start).String()).Msg("usage updater: scan complete")
 
 	// update snapshot usage
 	var snapUpdated, snapFailed, snapCount int
@@ -138,12 +143,17 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 		}
 		snapCount++
 
-		dataDir := s.snapshots.DataPath(tenant, name)
+		dataDir, err := s.snapshots.DataPath(tenant, name)
+		if err != nil {
+			log.Warn().Err(err).Str("snapshot", name).Msg("usage updater: invalid snapshot path, skipping")
+			snapFailed++
+			return true
+		}
 
 		if usageMap == nil {
 			return true
 		}
-		relPath, _ := filepath.Rel(s.mountPoint, dataDir)
+		relPath := s.relToMount(dataDir)
 		qi, ok := usageMap[relPath]
 		if !ok {
 			log.Warn().Str("snapshot", name).Str("path", relPath).Msg("usage updater: snapshot not found in bulk qgroup data")
@@ -168,5 +178,5 @@ func (s *Storage) updateAll(ctx context.Context, mgr *btrfs.Manager, tenant stri
 		return true
 	})
 
-	log.Debug().Str("tenant", tenant).Int("snapshots", snapCount).Int("updated", snapUpdated).Int("failed", snapFailed).Msg("usage updater: snapshot scan complete")
+	log.Ctx(ctx).Debug().Int("snapshots", snapCount).Int("updated", snapUpdated).Int("failed", snapFailed).Msg("usage updater: snapshot scan complete")
 }

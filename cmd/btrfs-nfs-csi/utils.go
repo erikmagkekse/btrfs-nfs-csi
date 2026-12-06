@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -41,11 +42,7 @@ func printLabels(header string, labels map[string]string, indent int) {
 		fmt.Printf("%-*s%s\n", indent, header, "none")
 		return
 	}
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
+	keys := slices.Sorted(maps.Keys(labels))
 	for i, k := range keys {
 		if i == 0 {
 			fmt.Printf("%-*s%s=%s\n", indent, header, k, labels[k])
@@ -355,10 +352,38 @@ var (
 	timingLine string
 )
 
-func initClient(cmd *cli.Command) error {
+func initClient(ctx context.Context, cmd *cli.Command) error {
+	resolved := Agent{
+		URL:      cmd.String("agent-url"),
+		Token:    cmd.String("agent-token"),
+		Identity: config.IdentityCLI,
+	}
+	if resolved.URL == "" || resolved.Token == "" {
+		// Per-field merge so explicit --agent-url or AGENT_URL still
+		// wins when a saved agent is also present.
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		if active, ok := cfg.Active(); ok {
+			if resolved.URL == "" {
+				resolved.URL = active.URL
+			}
+			if resolved.Token == "" {
+				resolved.Token = active.Token
+			}
+			if active.Identity != "" {
+				resolved.Identity = active.Identity
+			}
+			resolved.TLSSkipVerify = active.TLSSkipVerify
+		}
+	}
 	var err error
-	apiClient, err = agentclient.NewClient(cmd.String("agent-url"), cmd.String("agent-token"), config.IdentityCLI)
-	return err
+	apiClient, err = newAgentClient(resolved)
+	if err != nil {
+		return err
+	}
+	return apiClient.Resolve(ctx)
 }
 
 func withCLIHooks(cmds ...*cli.Command) []*cli.Command {
@@ -366,10 +391,10 @@ func withCLIHooks(cmds ...*cli.Command) []*cli.Command {
 		cmd.Flags = append(cmd.Flags,
 			&cli.StringFlag{Name: "agent-url", Sources: cli.EnvVars("AGENT_URL"), Usage: "agent API URL"},
 			&cli.StringFlag{Name: "agent-token", Sources: cli.EnvVars("AGENT_TOKEN"), Usage: "tenant token"},
-			&cli.StringFlag{Name: "output", Aliases: []string{"o"}, Value: outputTable, Usage: "output format: table, wide, json, json,wide"},
+			outputFlag(),
 		)
 		cmd.Before = func(ctx context.Context, c *cli.Command) (context.Context, error) {
-			if err := initClient(c); err != nil {
+			if err := initClient(ctx, c); err != nil {
 				return ctx, err
 			}
 			cmdStart = time.Now()
@@ -395,6 +420,22 @@ func watchAction(fn cli.ActionFunc) cli.ActionFunc {
 			return fn(ctx, cmd)
 		})
 	}
+}
+
+func outputFlag() cli.Flag {
+	return &cli.StringFlag{
+		Name:    "output",
+		Aliases: []string{"o"},
+		Value:   outputTable,
+		Usage:   "output format: table, wide, json, json,wide",
+	}
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func isWide(cmd *cli.Command) bool {

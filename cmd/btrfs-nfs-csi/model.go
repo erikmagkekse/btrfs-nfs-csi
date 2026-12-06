@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/erikmagkekse/btrfs-nfs-csi/agent/api/v1/models"
+	"github.com/erikmagkekse/btrfs-nfs-csi/config"
 	"github.com/urfave/cli/v3"
 )
 
@@ -83,7 +84,7 @@ func volumeCmd() *cli.Command {
 				Usage:     "create a volume",
 				ArgsUsage: "<name> <size>",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "compression", Aliases: []string{"c"}, Usage: "compression: zstd, lzo, zlib"},
+					&cli.StringFlag{Name: "compression", Aliases: []string{"c"}, Usage: `compression: zstd, lzo, zlib, none ("" unsets)`},
 					&cli.BoolFlag{Name: "nocow", Aliases: []string{"C"}, Usage: "disable copy-on-write (for databases)"},
 					&cli.IntFlag{Name: "uid", Aliases: []string{"u"}, Usage: "owner UID"},
 					&cli.IntFlag{Name: "gid", Aliases: []string{"g"}, Usage: "owner GID"},
@@ -112,7 +113,7 @@ func volumeCmd() *cli.Command {
 					&cli.IntFlag{Name: "uid", Aliases: []string{"u"}, Usage: "owner UID"},
 					&cli.IntFlag{Name: "gid", Aliases: []string{"g"}, Usage: "owner GID"},
 					&cli.StringFlag{Name: "mode", Aliases: []string{"m"}, Usage: "directory mode (octal)"},
-					&cli.StringFlag{Name: "compression", Usage: "compression: zstd, lzo, zlib, none"},
+					&cli.StringFlag{Name: "compression", Usage: `compression: zstd, lzo, zlib, none ("" unsets)`},
 					&cli.BoolFlag{Name: "nocow", Usage: "disable copy-on-write"},
 				},
 				Action: volumeSet,
@@ -314,7 +315,14 @@ func taskCmd() *cli.Command {
 						sortBy = sortCreated
 					}
 					rev := !cmd.Bool("asc")
-					opts := buildListOpts(cmd)
+					opts := cliListOpts{
+						ListOpts: models.ListOpts{Labels: splitLabelsFlag(cmd)},
+						allSet:   cmd.Bool("all"),
+						labelSet: cmd.IsSet("label"),
+					}
+					if !opts.allSet {
+						opts.Labels = append(opts.Labels, config.LabelTenant+"="+apiClient.Whoami().Tenant)
+					}
 					return runWatch(ctx, cmd, func() error {
 						return listTasks(ctx, cmd, taskType, sortBy, rev, opts)
 					})
@@ -343,11 +351,61 @@ func taskCmd() *cli.Command {
 						Name:  models.TaskTypeScrub,
 						Usage: "start a btrfs scrub",
 						Flags: []cli.Flag{
+							&cli.BoolFlag{Name: "readonly", Aliases: []string{"r"}, Usage: "scan only, do not attempt repair"},
+							&cli.BoolFlag{Name: "force", Aliases: []string{"f"}, Usage: "force start even if a finished scrub is recorded"},
+							&cli.IntFlag{Name: "ioprio-class", Usage: "IO priority class (0=none, 1=realtime, 2=best-effort, 3=idle)"},
+							&cli.IntFlag{Name: "ioprio-classdata", Usage: "IO priority within class (0-7, 0=highest)"},
 							&cli.DurationFlag{Name: "timeout", Aliases: []string{"t"}, Usage: "timeout (e.g. 1h, 30m)"},
 							&cli.BoolFlag{Name: "wait", Aliases: []string{"W"}, Usage: "wait for completion"},
 							labelFlag(),
 						},
 						Action: taskCreateScrub,
+					},
+					{
+						Name:  models.TaskTypeBalance,
+						Usage: "start a btrfs balance",
+						Flags: []cli.Flag{
+							&cli.IntFlag{Name: "dusage", Usage: "only balance data chunks with usage < N% (0-100)"},
+							&cli.IntFlag{Name: "musage", Usage: "only balance metadata chunks with usage < N% (0-100)"},
+							&cli.IntFlag{Name: "susage", Usage: "only balance system chunks with usage < N% (0-100)"},
+							&cli.StringFlag{Name: "dprofiles", Usage: "only balance data chunks on given profile (e.g. raid1)"},
+							&cli.StringFlag{Name: "mprofiles", Usage: "only balance metadata chunks on given profile"},
+							&cli.IntFlag{Name: "ddevid", Usage: "only balance data chunks on given device ID"},
+							&cli.IntFlag{Name: "mdevid", Usage: "only balance metadata chunks on given device ID"},
+							&cli.StringFlag{Name: "dconvert", Usage: "convert data profile (e.g. raid1, raid1,soft)"},
+							&cli.StringFlag{Name: "mconvert", Usage: "convert metadata profile"},
+							&cli.StringFlag{Name: "sconvert", Usage: "convert system profile"},
+							&cli.BoolFlag{Name: "force", Aliases: []string{"f"}, Usage: "allow reducing metadata integrity (required for some convert operations)"},
+							&cli.DurationFlag{Name: "timeout", Aliases: []string{"t"}, Usage: "timeout (e.g. 1h, 30m)"},
+							&cli.BoolFlag{Name: "wait", Aliases: []string{"W"}, Usage: "wait for completion"},
+							labelFlag(),
+						},
+						Action: taskCreateBalance,
+					},
+					{
+						Name:  models.TaskTypeDefragment,
+						Usage: "defragment a volume or a sub-path within a volume",
+						Flags: []cli.Flag{
+							&cli.StringFlag{Name: "volume", Usage: "volume to defragment (required)"},
+							&cli.StringFlag{Name: "path", Usage: "sub-path relative to the volume data dir"},
+							&cli.StringFlag{Name: "compress", Usage: "recompress during defrag: zstd, lzo, zlib, or none (default none)"},
+							&cli.BoolFlag{Name: "no-recursive", Usage: "do not recurse into subdirectories"},
+							&cli.IntFlag{Name: "threshold", Usage: "target extent size in bytes; files whose extents already exceed this are skipped"},
+							&cli.DurationFlag{Name: "timeout", Aliases: []string{"t"}, Usage: "timeout (e.g. 1h, 30m)"},
+							&cli.BoolFlag{Name: "wait", Aliases: []string{"W"}, Usage: "wait for completion"},
+							labelFlag(),
+						},
+						Action: taskCreateDefragment,
+					},
+					{
+						Name:  models.TaskTypeQuotaRescan,
+						Usage: "rebuild btrfs qgroup accounting (filesystem-wide)",
+						Flags: []cli.Flag{
+							&cli.DurationFlag{Name: "timeout", Aliases: []string{"t"}, Usage: "timeout (e.g. 1h, 30m)"},
+							&cli.BoolFlag{Name: "wait", Aliases: []string{"W"}, Usage: "wait for completion"},
+							labelFlag(),
+						},
+						Action: taskCreateQuotaRescan,
 					},
 					{
 						Name:  models.TaskTypeTest,

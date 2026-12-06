@@ -15,5 +15,5 @@ in buildGoModule {
 
   subPackages = [ "cmd/btrfs-nfs-csi" ];
 
-  vendorHash = "sha256-V0Wy6ss33a0p2ptMRLuaAnRzEe5OgWy2nSfJ0xShhLo=";
+  vendorHash = "sha256-4ILdOd1f/Spyaj6T3PkmfL3TwMtZOG1OttVzvLORhho=";
 }
