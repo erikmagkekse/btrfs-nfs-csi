@@ -75,6 +75,7 @@ in
         };
         path = [
           pkgs.btrfs-progs
+          pkgs.e2fsprogs    # Required for chattr
           pkgs.nfs-utils
         ];
         script = "${cfg.package}/bin/btrfs-nfs-csi agent";
